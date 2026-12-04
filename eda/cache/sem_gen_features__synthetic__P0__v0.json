@@ -1,0 +1,10 @@
+{
+  "operator": "sem_gen_features",
+  "dataset": "synthetic",
+  "prompt_id": "P0",
+  "variant": 0,
+  "llm": "openai/qwen3.5-397b-a17b",
+  "temperature": 0.0,
+  "nl_prompt": "Generate features that help to predict the total sales of a store over the next 7 days.",
+  "code": "def _sem_gen_features(df):\n    # (day_of_week: Integer representation of the day of the week (0-6) to capture weekly seasonality effects on sales)\n    # Input samples: 'date': [np.datetime64('2024-01-01T00:00:00.000000000'), np.datetime64('2024-01-02T00:00:00.000000000'), np.datetime64('2024-01-03T00:00:00.000000000')]\n    df['day_of_week'] = df['date'].dt.dayofweek\n\n    # (is_weekend: Binary indicator (1 if Saturday/Sunday, 0 otherwise) as consumer behavior often differs on weekends)\n    # Input samples: 'date': [np.datetime64('2024-01-01T00:00:00.000000000'), np.datetime64('2024-01-02T00:00:00.000000000'), np.datetime64('2024-01-03T00:00:00.000000000')]\n    df['is_weekend'] = (df['date'].dt.dayofweek >= 5).astype(int)\n\n    # (promo_count_7d: Sum of promotional days over the last 7 days, indicating recent promotional intensity affecting demand)\n    # Input samples: 'promo': [np.int64(0), np.int64(0), np.int64(1)]\n    df['promo_count_7d'] = df['promo'].rolling(window=7, min_periods=1).sum()\n\n    # (sales_mean_7d: Rolling mean of sales over the last 7 days, capturing short-term sales trends and momentum)\n    # Input samples: 'sales': [np.float64(97.82), np.float64(106.18), np.float64(148.92)]\n    df['sales_mean_7d'] = df['sales'].rolling(window=7, min_periods=1).mean()\n\n    # (sales_mean_14d: Rolling mean of sales over the last 14 days, providing a longer-term baseline for sales performance)\n    # Input samples: 'sales': [np.float64(97.82), np.float64(106.18), np.float64(148.92)]\n    df['sales_mean_14d'] = df['sales'].rolling(window=14, min_periods=1).mean()\n\n    return df"
+}
