@@ -49,3 +49,6 @@ experiments/sigmod/logs/*
 autogluon_*/
 Autogluon*/
 ag_*/
+
+
+rossmann_store_sales_test/datasets/
