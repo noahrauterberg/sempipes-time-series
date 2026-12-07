@@ -49,3 +49,6 @@ experiments/sigmod/logs/*
 autogluon_*/
 Autogluon*/
 ag_*/
+
+experiments/rossmann-store-sales/data/*
+experiments/walmart/data/*
