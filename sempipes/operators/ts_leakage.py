@@ -47,7 +47,8 @@ def _changed(new_cols, ref, other, rows):
     return bad
 
 
-def find_leaks(func, df, time_col, target_col, group_col=None, forbidden_cols=(), cutoff_quantile=0.7):
+def find_leaks(func, df, time_col, target_col, group_col=None, forbidden_cols=(), cutoff_quantile=0.7,
+               horizon=1):
     """Run all checks. Returns (new_cols, report).
 
     report is a dict:  {"order": True/False, "mix": [...], "same_day": [...], "future": [...], "crash": "..."}
@@ -86,9 +87,10 @@ def find_leaks(func, df, time_col, target_col, group_col=None, forbidden_cols=()
     if group_col:
         attempt("series check (one series alone)", check_mix)
 
-    # C) same day: change the target and the forbidden columns on one day; that day's features must
-    #    not change. Several days are tested (first, second, middle, last), because some leaks only show
-    #    at the edges (e.g. bfill fills the first day of a series with values from later days).
+    # C) same day / horizon: change the target and the forbidden columns on one day d; the features of
+    #    day d must not change, and with a forecast horizon h also those of the next h-1 time steps (they are
+    #    forecast at the same moment, before d is known). Several days are tested (first, second, middle, last),
+    #    because some leaks only show at the edges (e.g. bfill fills the first day with values from later days).
     dates = np.sort(original[time_col].unique())
     test_days = list(dict.fromkeys([dates[0], dates[min(1, len(dates) - 1)], dates[len(dates) // 2], dates[-1]]))
     same_day = set()
@@ -99,8 +101,10 @@ def find_leaks(func, df, time_col, target_col, group_col=None, forbidden_cols=()
             for col in [target_col, *forbidden_cols]:
                 pert.loc[mask, col] = pert.loc[mask, col] * 10 + 1
             out_pert = _keyed(func(pert), keys)
-            day_rows = ref.index.get_level_values(time_col) == day if group_col else ref.index == day
-            same_day.update(_changed(new_cols, ref, out_pert, ref.index[day_rows]))
+            i = int(np.searchsorted(dates, day))
+            blocked = dates[i:i + max(1, int(horizon))]          # day d and the next h-1 time steps
+            when = ref.index.get_level_values(time_col) if group_col else ref.index
+            same_day.update(_changed(new_cols, ref, out_pert, ref.index[np.isin(when, blocked)]))
         attempt("same-day check", check_day)
     report["same_day"] = sorted(same_day)
 
@@ -125,7 +129,7 @@ def has_problem(report):
     return report["order"] or bool(leaking_columns(report)) or report["crash"] is not None
 
 
-def explain(report, time_col, target_col, group_col=None, forbidden_cols=()):
+def explain(report, time_col, target_col, group_col=None, forbidden_cols=(), horizon=1):
     """One message with ALL problems and how to fix each one (this text is sent back to the LLM)."""
     msgs = []
     if report["order"]:
@@ -139,10 +143,17 @@ def explain(report, time_col, target_col, group_col=None, forbidden_cols=()):
                     f"df.groupby('{group_col}')['{target_col}'].shift(1).")
     if report["same_day"]:
         cols = ", ".join([f"'{target_col}'", *[f"'{c}'" for c in forbidden_cols]])
-        msgs.append(f"SAME-DAY LEAKAGE in {report['same_day']}: these features use today's value of {cols}, "
-                    f"which is not known when we predict today. Only use values from earlier days: shift(1) BEFORE "
-                    f"rolling/ewm/expanding (e.g. s.shift(1).rolling(7).mean()), no ratios or differences with "
-                    f"today's value.")
+        h = max(1, int(horizon))
+        if h == 1:
+            msgs.append(f"SAME-DAY LEAKAGE in {report['same_day']}: these features use today's value of {cols}, "
+                        f"which is not known when we predict today. Only use values from earlier days: shift(1) "
+                        f"BEFORE rolling/ewm/expanding (e.g. s.shift(1).rolling(7).mean()), no ratios or "
+                        f"differences with today's value.")
+        else:
+            msgs.append(f"HORIZON LEAKAGE in {report['same_day']}: the forecast horizon is {h} steps, so for time "
+                        f"t the newest known value of {cols} is the one at t-{h}. These features use newer values. "
+                        f"Use shift({h}) or more (e.g. s.shift({h}).rolling(7).mean(), lags {h}, {h + 1}, "
+                        f"{max(h + 1, 2 * h)}); shift(1)...shift({h - 1}) are not allowed.")
     if report["future"]:
         msgs.append(f"FUTURE LEAKAGE in {report['future']}: these features use later dates. Do not use "
                     f"shift(-k), center=True, bfill, or mean/std/min/max over the whole column or whole series "
@@ -153,7 +164,7 @@ def explain(report, time_col, target_col, group_col=None, forbidden_cols=()):
     return "The generated features break time-series rules:\n- " + "\n- ".join(msgs)
 
 
-def code_hints(code, time_col, target_col, group_col=None):
+def code_hints(code, time_col, target_col, group_col=None, horizon=1):
     """Point at the line patterns that usually CAUSE the problems found by the tests.
     The tests decide whether code is rejected; these hints only tell the LLM where to look."""
     hints = []
@@ -164,6 +175,11 @@ def code_hints(code, time_col, target_col, group_col=None):
     if re.search(r"ffill|method=['\"]pad", code) and group_col:
         hints.append(f"You use ffill on the whole table; this copies values from one '{group_col}' into the next. "
                      f"Remove it, or do it within each series: df.groupby('{group_col}')[col].ffill().")
+    h = max(1, int(horizon))
+    short = sorted({int(k) for k in re.findall(r"\.shift\(\s*(?:periods\s*=\s*)?(\d+)\s*\)", code) if 0 < int(k) < h})
+    if short:
+        hints.append(f"You use shift({', '.join(map(str, short))}), but the forecast horizon is {h}: values newer "
+                     f"than t-{h} are not known yet. Use shift({h}) or larger.")
     if re.search(r"\.shift\(\s*-", code):
         hints.append("You use shift(-k): that is a FUTURE value. Only use shift(k) with k >= 1.")
     if re.search(r"center\s*=\s*True", code):
@@ -182,11 +198,13 @@ def code_hints(code, time_col, target_col, group_col=None):
     return hints
 
 
-def check_ts_leakage(func, df, time_col, target_col, group_col=None, forbidden_cols=(), cutoff_quantile=0.7):
+def check_ts_leakage(func, df, time_col, target_col, group_col=None, forbidden_cols=(), cutoff_quantile=0.7,
+                     horizon=1):
     """Raise TimeSeriesLeakageError listing ALL problems; return the new columns if there are none."""
-    new_cols, report = find_leaks(func, df, time_col, target_col, group_col, forbidden_cols, cutoff_quantile)
+    new_cols, report = find_leaks(func, df, time_col, target_col, group_col, forbidden_cols, cutoff_quantile, horizon)
     if has_problem(report):
-        raise TimeSeriesLeakageError(explain(report, time_col, target_col, group_col, forbidden_cols), report)
+        raise TimeSeriesLeakageError(explain(report, time_col, target_col, group_col, forbidden_cols, horizon),
+                                     report)
     return new_cols
 
 
@@ -202,6 +220,9 @@ def suspect_same_day_columns(df, time_col, target_col, group_col=None, r2_now_mi
       2. "today >> yesterday": the column's value today explains the target much better than its value
          yesterday (R^2 today >= r2_now_min and R^2 today - R^2 yesterday >= r2_gain_min). Series levels are
          removed first, so a store being big does not count.
+    Both tests run twice: on the values, and on the day-to-day CHANGES. Changes matter for trending series
+    (e.g. stock prices): there every price is close to yesterday's price, so the values hide a same-day column,
+    but today's change in High, Low or Adj Close still moves with today's change in Close.
     Returns {column: reason}.
     """
     keys = [group_col, time_col] if group_col else [time_col]
@@ -211,16 +232,13 @@ def suspect_same_day_columns(df, time_col, target_col, group_col=None, r2_now_mi
     if not candidates:
         return {}
 
-    y = d[target_col].astype(float)
-    X = d[candidates].astype(float)
-    if group_col:  # remove the level of each series
-        y = y - d.groupby(group_col)[target_col].transform("mean")
-        X = X - d.groupby(group_col)[candidates].transform("mean")
-    lag = d.groupby(group_col)[candidates].shift(1) if group_col else d[candidates].shift(1)
-    if group_col:
-        lag = lag - lag.groupby(d[group_col]).transform("mean")
+    def within(frame, how):  # per series: remove the level, or take the change from the previous step
+        if how == "values":
+            return frame - frame.groupby(d[group_col]).transform("mean") if group_col else frame
+        return frame.groupby(d[group_col]).diff() if group_col else frame.diff()
 
-    found = {}
+    def previous(frame):
+        return frame.groupby(d[group_col]).shift(1) if group_col else frame.shift(1)
 
     def r2(a, b):
         ok = a.notna() & b.notna()
@@ -228,26 +246,34 @@ def suspect_same_day_columns(df, time_col, target_col, group_col=None, r2_now_mi
             return 0.0
         return float(np.corrcoef(a[ok], b[ok])[0, 1] ** 2)
 
-    # test 2: today much better than yesterday
-    for c in candidates:
-        now, before = r2(X[c], y), r2(lag[c], y)
-        if now >= r2_now_min and now - before >= r2_gain_min:
-            found[c] = f"today's value explains the target much better than yesterday's (R2 {now:.2f} vs {before:.2f})"
+    found = {}
+    for how in ("values", "changes"):
+        y = within(d[target_col].astype(float), how)
+        X = within(d[candidates].astype(float), how)
+        lag = previous(X)
+        label = "" if how == "values" else " (day-to-day changes)"
 
-    # test 1: columns of the same row rebuild the target
-    ok = X.notna().all(axis=1) & y.notna()
-    if ok.sum() >= 10:
-        def fit_r2(cols):
-            A = np.column_stack([X.loc[ok, cols].to_numpy(), np.ones(ok.sum())])
-            coef, *_ = np.linalg.lstsq(A, y[ok].to_numpy(), rcond=None)
-            res = y[ok].to_numpy() - A @ coef
-            return 1 - res.var() / y[ok].var()
-        full = fit_r2(candidates)
-        if full >= rebuild_r2_min:
-            for c in candidates:
-                rest = [k for k in candidates if k != c]
-                without = fit_r2(rest) if rest else 0.0
-                if (1 - without) >= 3 * (1 - full) + 0.002:  # the rest can no longer rebuild the target
-                    found.setdefault(c, f"together with other columns of the same row it rebuilds the target "
-                                        f"exactly (R2 {full:.3f}; without it {without:.3f})")
+        # test 2: today much better than yesterday
+        for c in candidates:
+            now, before = r2(X[c], y), r2(lag[c], y)
+            if now >= r2_now_min and now - before >= r2_gain_min:
+                found.setdefault(c, f"today's value explains the target much better than yesterday's{label} "
+                                    f"(R2 {now:.2f} vs {before:.2f})")
+
+        # test 1: columns of the same row rebuild the target
+        ok = X.notna().all(axis=1) & y.notna()
+        if ok.sum() >= 10 and y[ok].var() > 0:
+            def fit_r2(cols, X=X, y=y, ok=ok):
+                A = np.column_stack([X.loc[ok, cols].to_numpy(), np.ones(ok.sum())])
+                coef, *_ = np.linalg.lstsq(A, y[ok].to_numpy(), rcond=None)
+                res = y[ok].to_numpy() - A @ coef
+                return 1 - res.var() / y[ok].var()
+            full = fit_r2(candidates)
+            if full >= rebuild_r2_min:
+                for c in candidates:
+                    rest = [k for k in candidates if k != c]
+                    without = fit_r2(rest) if rest else 0.0
+                    if (1 - without) >= 3 * (1 - full) + 0.002:  # the rest can no longer rebuild the target
+                        found.setdefault(c, f"together with other columns of the same row it rebuilds the "
+                                            f"target{label} exactly (R2 {full:.3f}; without it {without:.3f})")
     return found

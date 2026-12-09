@@ -55,21 +55,23 @@ MAX_SERIES_TO_CHECK = 5  # the checker runs the code several times; a few series
 HISTORY_STEPS = 120      # time steps per series kept from fit, so lags work at the start of new data
 
 
-def _time_rules(time_col, target_col, group_col, forbidden_cols):
+def _time_rules(time_col, target_col, group_col, forbidden_cols, horizon=1):
+    h = max(1, int(horizon))
     group_rule = (f"- The table contains several separate series, one per value of `{group_col}`. Compute every "
                   f"lag and rolling statistic within its own series: df.groupby('{group_col}')[...].\n"
                   if group_col else "")
     forbidden_rule = (f"- These columns are only known at the END of the day, like the target itself: "
-                      f"{list(forbidden_cols)}. Treat them like `{target_col}`: only use their past values.\n"
+                      f"{list(forbidden_cols)}. Treat them like `{target_col}`: only their values from t-{h} or earlier.\n"
                       if forbidden_cols else "")
     return f"""
 IMPORTANT: THIS IS TIME-SERIES DATA AND THE TASK IS FORECASTING.
 Time column: `{time_col}`. Target (the value we forecast): `{target_col}`.{f" Series id: `{group_col}`." if group_col else ""}
 A feature in the row for time t is used to predict `{target_col}` at time t BEFORE it is known.
 The code is tested automatically and REJECTED if it breaks one of these rules:
-- Only use `{target_col}` values from EARLIER times: .shift(k) with k >= 1. Apply shift(1) BEFORE
-  rolling/ewm/expanding, e.g. s.shift(1).rolling(7).mean(). Never use today's `{target_col}` in a feature
-  (no ratios, differences or normalisation with today's value).
+- FORECAST HORIZON: {h} time step(s). The forecast for time t is made {h} step(s) before t, so the newest
+  known value of `{target_col}` is the one at t-{h}. Only use .shift(k) with k >= {h}. Apply shift({h}) BEFORE
+  rolling/ewm/expanding, e.g. s.shift({h}).rolling(7).mean(). Never use `{target_col}` values newer than t-{h}
+  (no ratios, differences or normalisation with them).
 - Never use future values: no shift(-k), no center=True, no bfill, no mean/std/min/max over the whole
   column or whole series (use expanding() on shifted values instead).
 {group_rule}{forbidden_rule}- The rows may NOT be sorted by time. Sort a copy internally if needed, but return the rows in the ORIGINAL
@@ -222,6 +224,7 @@ class LLMTimeSeriesFeatureGenerator(LLMFeatureGenerator):
         forbidden_cols: tuple | str = "auto",
         max_attempts: int = 8,
         keep_target: bool = True,
+        horizon: int = 1,
         eval_mode: str = skrub.eval_mode(),
         _pipeline_summary: PipelineSummary | None | DataOp = None,
         _prefitted_state: dict[str, Any] | DataOp | None = None,
@@ -235,6 +238,7 @@ class LLMTimeSeriesFeatureGenerator(LLMFeatureGenerator):
         self.forbidden_cols = forbidden_cols
         self.max_attempts = max_attempts
         self.keep_target = keep_target
+        self.horizon = horizon
 
     # ------------------------------------------------------------------ helpers
     def _keys(self):
@@ -311,7 +315,7 @@ class LLMTimeSeriesFeatureGenerator(LLMFeatureGenerator):
     def _find_leaks(self, code, df):
         func = safe_exec(code, variable_to_return="_sem_gen_features")
         return find_leaks(func, self._check_data(df), self.time_col_, self.target_col_,
-                          self.group_col_, self.forbidden_cols_)
+                          self.group_col_, self.forbidden_cols_, horizon=self.horizon)
 
     # ------------------------------------------------------------------ layer 2: checker in the retry loop
     def _try_to_execute(self, code, df):  # pylint: disable=arguments-differ
@@ -331,8 +335,9 @@ class LLMTimeSeriesFeatureGenerator(LLMFeatureGenerator):
                 best = self._last_runnable_
                 if best is None or len(clean) >= best[2]:
                     self._last_runnable_ = (code, report, len(clean))
-            message = explain(report, self.time_col_, self.target_col_, self.group_col_, self.forbidden_cols_)
-            hints = code_hints(code, self.time_col_, self.target_col_, self.group_col_)
+            message = explain(report, self.time_col_, self.target_col_, self.group_col_, self.forbidden_cols_,
+                              self.horizon)
+            hints = code_hints(code, self.time_col_, self.target_col_, self.group_col_, self.horizon)
             if hints:
                 message += "\nLikely causes in YOUR code:\n- " + "\n- ".join(hints)
             if clean:
@@ -374,7 +379,7 @@ class LLMTimeSeriesFeatureGenerator(LLMFeatureGenerator):
         # layer 1: prompt = SemPipes' prompt (samples in the REAL row order) + our rules
         prompt = _build_prompt_from_df(df, self.nl_prompt, self.how_many,
                                        self._pipeline_summary, self._inspirations)
-        prompt += _time_rules(self.time_col_, self.target_col_, self.group_col_, self.forbidden_cols_)
+        prompt += _time_rules(self.time_col_, self.target_col_, self.group_col_, self.forbidden_cols_, self.horizon)
 
         self._iterative_code_generation(df, prompt=prompt)
 
@@ -393,9 +398,9 @@ class LLMTimeSeriesFeatureGenerator(LLMFeatureGenerator):
         # and its first lags / rolling means need these last values
         d = df.sort_values(self._keys())
         if self.group_col_:
-            d = d.groupby(self.group_col_).tail(HISTORY_STEPS)
+            d = d.groupby(self.group_col_).tail(max(HISTORY_STEPS, 3 * int(self.horizon) + 60))
         else:
-            d = d.tail(HISTORY_STEPS)
+            d = d.tail(max(HISTORY_STEPS, 3 * int(self.horizon) + 60))
         self.history_ = d.reset_index(drop=True)
         return self
 
@@ -433,11 +438,12 @@ class LLMTimeSeriesFeatureGenerator(LLMFeatureGenerator):
 
 class SemGenTsFeatures:  # pylint: disable=too-few-public-methods
     def generate_features_estimator(self, nl_prompt, name, how_many, time_col, target_col, group_col, forbidden_cols,
-                                    keep_target=True):
+                                    keep_target=True, horizon=1):
         return LLMTimeSeriesFeatureGenerator(
             nl_prompt, how_many, time_col, target_col, group_col,
             forbidden_cols if isinstance(forbidden_cols, str) else tuple(forbidden_cols),
             keep_target=keep_target,
+            horizon=horizon,
             _pipeline_summary=skrub.var(f"sempipes_pipeline_summary__{name}", None),
             _prefitted_state=skrub.var(f"sempipes_prefitted_state__{name}", None),
             _memory=skrub.var(f"sempipes_memory__{name}", []),
@@ -455,7 +461,8 @@ def sem_gen_ts_features(
     forbidden_cols: tuple | str = "auto",
     how_many: int = 10,
     keep_target: bool = True,
+    horizon: int = 1,
 ) -> DataOp:
     estimator = SemGenTsFeatures().generate_features_estimator(
-        nl_prompt, name, how_many, time_col, target_col, group_col, forbidden_cols, keep_target)
+        nl_prompt, name, how_many, time_col, target_col, group_col, forbidden_cols, keep_target, horizon)
     return self.skb.apply(estimator, how="no_wrap").skb.set_name(name)
